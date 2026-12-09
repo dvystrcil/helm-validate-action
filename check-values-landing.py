@@ -47,6 +47,18 @@ def parse_quantity(name, value):
     return round(n * 1000) if name == "cpu" else round(n)
 
 
+class _Deleted:
+    """A values key set to null. Helm deep-merges values, so null is the only
+    way to delete a chart default (`limits: {cpu: null}` drops the chart's CPU
+    limit, dvystrcil/harbor#56). It lands when the rendered block has NO such
+    key."""
+    def __repr__(self):
+        return "<deleted>"
+
+
+DELETED = _Deleted()
+
+
 def _normalize(block):
     """{"requests.cpu": 100, ...} for a resources mapping; {} if it sets nothing."""
     out = {}
@@ -54,7 +66,7 @@ def _normalize(block):
         return out
     for section in SECTIONS:
         for name, value in (block.get(section) or {}).items() if isinstance(block.get(section), dict) else ():
-            out[f"{section}.{name}"] = parse_quantity(name, value)
+            out[f"{section}.{name}"] = DELETED if value is None else parse_quantity(name, value)
     return out
 
 
@@ -97,8 +109,11 @@ def values_resources(values):
         if isinstance(node, dict):
             for k, v in node.items():
                 p = f"{path}.{k}" if path else str(k)
-                if k == "resources" and _normalize(v):
-                    out.append((p, _normalize(v)))
+                block = _normalize(v) if k == "resources" else {}
+                # A block of only nulls matches any rendered block lacking
+                # those keys, so it proves nothing about the path: skip it.
+                if any(x is not DELETED for x in block.values()):
+                    out.append((p, block))
                 walk(v, p)
         elif isinstance(node, list):
             for i, v in enumerate(node):
@@ -127,7 +142,9 @@ def rendered_resources(text):
 
 
 def _lands(block, rendered):
-    return any(all(r.get(k) == v for k, v in block.items()) for r in rendered)
+    return any(all((k not in r) if v is DELETED else r.get(k) == v
+                   for k, v in block.items())
+               for r in rendered)
 
 
 def check(values_text, rendered_text, elsewhere):

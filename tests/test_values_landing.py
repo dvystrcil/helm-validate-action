@@ -147,6 +147,37 @@ class TestLanding(unittest.TestCase):
             """)
         self.assertEqual(len(p), 1, p)
 
+    def test_null_deletes_a_chart_default_and_lands(self):
+        # dvystrcil/harbor#56: `cpu: null` deletes the chart's default CPU
+        # limit (Helm deep-merges, so leaving the key out keeps it). The
+        # rendered block has no limits.cpu at all, which is the point.
+        self.assertEqual(problems("""\
+            app:
+              resources:
+                limits: {cpu: null, memory: 5Gi}
+            """), [])
+
+    def test_null_key_still_present_in_render_is_not_landed(self):
+        # The sidecar renders requests.cpu, so a values block that deletes it
+        # does not match the sidecar.
+        p = problems("""\
+            sidecar:
+              resources:
+                requests: {cpu: null, memory: 32Mi}
+            """)
+        self.assertEqual(len(p), 1, p)
+
+    def test_null_only_block_is_skipped_as_unverifiable(self):
+        # A block that only deletes keys matches ANY rendered block without
+        # them (a PVC's resources has no cpu), so it cannot prove the path is
+        # read. Skip it, like an empty block, rather than pass it by accident.
+        self.assertEqual(landing.values_resources({"x": {"resources": {"limits": {"cpu": None}}}}), [])
+        self.assertEqual(problems("""\
+            nowhere:
+              resources:
+                limits: {cpu: null}
+            """), [])
+
     def test_non_container_resources_land_too(self):
         self.assertEqual(problems("""\
             db:
