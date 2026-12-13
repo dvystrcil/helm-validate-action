@@ -1,0 +1,8 @@
+apiVersion: v2
+name: external-ref
+description: >-
+  Self-test fixture (issue #15). Its values.schema.json has an external $ref,
+  the shape bjw-s common-based charts ship. Patched Helm (3.22.2+, 4.3.3+,
+  GHSA-93vf-7wpc-3qjq) refuses to render it unless schema validation is skipped.
+type: application
+version: 0.1.0
