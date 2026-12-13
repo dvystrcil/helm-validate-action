@@ -145,6 +145,7 @@ Inputs:
 | `values-file` | `values.yaml` | Values file to validate |
 | `helm-set` | *(empty)* | Extra `--set`/`--set-string` args, rarely needed |
 | `resources-rendered-elsewhere` | *(empty)* | Dotted paths of `resources:` blocks the chart renders some other way than as a resources mapping (see below) |
+| `skip-schema-validation` | `false` | **Temporary opt-out.** `true` skips the chart's values-schema check; only for a schema with a remote `$ref` you can't patch (see below) |
 
 ## Outputs
 
@@ -202,6 +203,39 @@ Declarations are checked in both directions. An entry naming no block
 fails as stale, and an entry whose block does land as a mapping fails as
 unnecessary, so the list cannot quietly excuse the next block written at a
 path that stopped being special.
+
+## Skipping schema validation (temporary)
+
+> **Warning:** `skip-schema-validation: 'true'` turns off the check this
+> action exists for. A removed or renamed key then renders without error.
+> Use it only for a chart that cannot render otherwise, and remove it when
+> the chart is fixed.
+
+Patched Helm (3.22.2+ and 4.3.3+, advisory
+[GHSA-93vf-7wpc-3qjq](https://github.com/helm/helm/security/advisories/GHSA-93vf-7wpc-3qjq))
+refuses a `values.schema.json` that `$ref`s a remote URL or a file. Charts
+built on the bjw-s common library (immich-charts 0.13.4, for one) ship such a
+schema, so `helm template` fails before it looks at your values:
+
+```
+external schema $ref resolution is not supported: https://raw.githubusercontent.com/bjw-s-labs/...
+```
+
+Pinning an unpatched Helm would bring the vulnerability back, so this action
+does not do that. A consumer with an affected chart opts out instead:
+
+```yaml
+- uses: dvystrcil/helm-validate-action@v2
+  with:
+    # ...
+    skip-schema-validation: 'true'  # chart schema has a remote $ref; remove when fixed upstream
+```
+
+The action then passes `--skip-schema-validation` to `helm template` and
+prints a `::warning::` naming the chart and version on every run, so a skip
+is never silent. Rendering and the values-landing check still run. Any value
+other than `true` or `false` fails the run. The default is `false`:
+every other consumer keeps full schema validation.
 
 ## What this deliberately does NOT do
 
