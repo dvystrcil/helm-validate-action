@@ -84,6 +84,16 @@ inputs:
       flags). Each entry must name a block that exists and does NOT land
       as a mapping; a stale or unnecessary entry fails the check.
     default: ""
+  skip-schema-validation:
+    description: >-
+      "true" passes --skip-schema-validation to helm template, so the chart's
+      values.schema.json is NOT checked. Only for a chart whose schema uses a
+      remote or file $ref (e.g. bjw-s common-library charts) that you cannot
+      patch: patched Helm (3.22.2+, 4.3.3+, GHSA-93vf-7wpc-3qjq) refuses
+      such a $ref outright. Temporary: remove it once the chart ships a
+      self-contained schema. Each skipped run prints a warning. Default
+      "false" (validation on).
+    default: "false"
 
 outputs:
   chart-version:
@@ -218,12 +228,28 @@ runs:
     - name: helm template (schema validation)
       id: render
       shell: bash
+      env:
+        SKIP_SCHEMA: ${{ inputs.skip-schema-validation }}
+        CHART_REF: ${{ steps.repo.outputs.ref }}
+        CHART_VERSION: ${{ steps.version.outputs.version }}
       run: |
         set -euo pipefail
         [ -f "${{ inputs.values-file }}" ] || {
           echo "::error::values-file not found: ${{ inputs.values-file }}"
           exit 1
         }
+        # helm 3.22.2+/4.3.3+ refuse a schema with a remote or file $ref
+        # (GHSA-93vf-7wpc-3qjq). The opt-out is per consumer and never silent.
+        schema_flags=()
+        case "$SKIP_SCHEMA" in
+          false) ;;
+          true)
+            schema_flags=(--skip-schema-validation)
+            echo "::warning::helm-validate: values schema validation SKIPPED for $CHART_REF $CHART_VERSION (skip-schema-validation: true). Remove the input once the chart's schema has no external \$ref." ;;
+          *)
+            echo "::error::skip-schema-validation must be \"true\" or \"false\", got \"$SKIP_SCHEMA\""
+            exit 1 ;;
+        esac
         # helm template performs full values-schema validation against
         # the chart's values.schema.json (when the chart ships one --
         # jetstack's cert-manager chart does, since v1.19). A removed,
@@ -237,6 +263,7 @@ runs:
           --version "${{ steps.version.outputs.version }}" \
           -f "${{ inputs.values-file }}" \
           ${{ inputs.helm-set }} \
+          ${schema_flags[@]+"${schema_flags[@]}"} \
           > "$out"
         echo "file=$out" >> "$GITHUB_OUTPUT"
         echo "HELM-VALIDATE-COMPLETE"

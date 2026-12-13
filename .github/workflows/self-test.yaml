@@ -216,6 +216,94 @@ jobs:
           grep -q 'postgres subchart has been removed' "$RUNNER_TEMP/bad.err" || { cat "$RUNNER_TEMP/bad.err"; exit 1; }
           echo "OCI-COMPLETE"
 
+  # skip-schema-validation (#15): patched Helm (3.22.2+, 4.3.3+,
+  # GHSA-93vf-7wpc-3qjq) refuses a values schema with an external $ref, so
+  # bjw-s common-based charts cannot render. The fixture chart has that
+  # shape. It is served from a local chart repo so the real action.yml path
+  # (helm repo add, helm template) runs without depending on a third party.
+  skip-schema-validation:
+    runs-on: ubuntu-latest
+    env:
+      CHART_REPO: http://127.0.0.1:8879
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Provide PyYAML
+        run: python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; }
+
+      # The runner image's helm can predate the fix, and the action keeps a
+      # helm that is already installed. Latest v3 is patched, so the default
+      # case below really meets the refusal.
+      - name: Install patched helm
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          helm version --short
+
+      - name: Serve the fixture chart from a local chart repo
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/chart-repo
+          helm package tests/fixtures/external-ref-chart -d /tmp/chart-repo
+          helm repo index /tmp/chart-repo --url "$CHART_REPO"
+          nohup python3 -m http.server 8879 --bind 127.0.0.1 -d /tmp/chart-repo >/tmp/chart-repo.log 2>&1 &
+          for _ in $(seq 1 20); do
+            curl -fsS "$CHART_REPO/index.yaml" >/dev/null && break
+            sleep 0.5
+          done
+          curl -fsS "$CHART_REPO/index.yaml" >/dev/null
+          python3 -c "import yaml; print(yaml.safe_load(open('tests/fixtures/external-ref-chart/Chart.yaml'))['version'])" > /tmp/external-ref.version
+          printf 'message: hi\n' > /tmp/external-ref-values.yaml
+
+      - name: "Default: schema validation stays on, so the external $ref must fail"
+        id: validated
+        continue-on-error: true
+        uses: ./
+        with:
+          chart-repo: ${{ env.CHART_REPO }}
+          chart-name: external-ref
+          chart-version-file: /tmp/external-ref.version
+          values-file: /tmp/external-ref-values.yaml
+
+      - name: "A value other than true/false must fail, not guess"
+        id: invalid
+        continue-on-error: true
+        uses: ./
+        with:
+          chart-repo: ${{ env.CHART_REPO }}
+          chart-name: external-ref
+          chart-version-file: /tmp/external-ref.version
+          values-file: /tmp/external-ref-values.yaml
+          skip-schema-validation: 'yes'
+
+      - name: "skip-schema-validation: 'true' must render"
+        id: skipped
+        uses: ./
+        with:
+          chart-repo: ${{ env.CHART_REPO }}
+          chart-name: external-ref
+          chart-version-file: /tmp/external-ref.version
+          values-file: /tmp/external-ref-values.yaml
+          skip-schema-validation: 'true'
+
+      - name: Assert outcomes
+        env:
+          VALIDATED: ${{ steps.validated.outcome }}
+          INVALID: ${{ steps.invalid.outcome }}
+          SKIPPED_RENDER: ${{ steps.skipped.outputs.rendered-file }}
+        run: |
+          set -euo pipefail
+          [ "$VALIDATED" = failure ] || { echo "::error::default run did not fail on the external \$ref ($VALIDATED): is schema validation still on?"; exit 1; }
+          [ "$INVALID" = failure ] || { echo "::error::skip-schema-validation: 'yes' did not fail ($INVALID)"; exit 1; }
+          grep -q 'name: test-release-external-ref' "$SKIPPED_RENDER" || { echo "::error::skipped render holds no ConfigMap"; exit 1; }
+          # Prove the default failed for the \$ref reason, not a pull error.
+          v=$(cat /tmp/external-ref.version)
+          if helm template t external-ref --repo "$CHART_REPO" --version "$v" \
+               -f /tmp/external-ref-values.yaml >/dev/null 2>/tmp/validated.err; then
+            echo "::error::fixture rendered with schema validation on"; exit 1; fi
+          # shellcheck disable=SC2016  # a literal $ref, not an expansion
+          grep -qF 'external schema $ref resolution is not supported' /tmp/validated.err || { cat /tmp/validated.err; exit 1; }
+          echo "SKIP-SCHEMA-VALIDATION-COMPLETE"
+
   # github-token-file: the path the homelab <repo>-helm-runner sets use.
   token-file:
     runs-on: ubuntu-latest
