@@ -157,14 +157,38 @@ jobs:
           echo "ARGOCD-APPLICATION-COMPLETE"
 
   # An OCI chart pinned in ArgoCD's native form (oci://.../immich, chart: '.'),
-  # through the REAL action.yml. immich 0.13+ ships only from OCI and has a
-  # values schema, so a removed key must fail and valid values must render.
+  # through the REAL action.yml. immich 0.13+ ships only from OCI, and its
+  # templates refuse a removed key, so that must fail and valid values must
+  # render.
+  #
+  # Why skip-schema-validation here: chart 0.13.4's values schema has an
+  # external $ref, which patched Helm (3.22.2+, 4.3.3+, GHSA-93vf-7wpc-3qjq)
+  # refuses. The removed-key check is a template check, so it still runs.
+  # Drop the skip once the fixture pins a chart version that bundles its
+  # schema; "Assert outcomes" fails when that happens.
   oci:
     runs-on: ubuntu-latest
     env:
       CHART_REPO: oci://ghcr.io/immich-app/immich-charts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # The runner image's helm can predate the fix, and the action keeps a
+      # helm that is already installed. Pinned, so this job's result does not
+      # change with the runner image.
+      - name: Install patched helm
+        env:
+          HELM_VERSION: v4.3.3
+          HELM_SHA256: 6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  # linux-amd64
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/helm.tar.gz"
+          curl -fsSL "https://get.helm.sh/helm-$HELM_VERSION-linux-amd64.tar.gz" -o "$tgz"
+          echo "$HELM_SHA256  $tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/helm-bin"
+          tar -xzf "$tgz" -C "$RUNNER_TEMP/helm-bin" --strip-components=1 linux-amd64/helm
+          echo "$RUNNER_TEMP/helm-bin" >> "$GITHUB_PATH"
+
       - name: Provide PyYAML
         run: python3 -c 'import yaml' 2>/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml; }
       - name: Values
@@ -183,6 +207,7 @@ jobs:
           chart-name: immich
           values-file: /tmp/good-values.yaml
           argocd-application: tests/fixtures/immich-oci-application.yaml
+          skip-schema-validation: 'true'
           github-token: ${{ github.token }}
           argocd-projects-repo: ${{ github.repository }}
           argocd-projects-ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -196,6 +221,7 @@ jobs:
           chart-name: immich
           values-file: /tmp/bad-values.yaml
           argocd-application: tests/fixtures/immich-oci-application.yaml
+          skip-schema-validation: 'true'
           github-token: ${{ github.token }}
           argocd-projects-repo: ${{ github.repository }}
           argocd-projects-ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -210,8 +236,15 @@ jobs:
           [ "$BAD" = failure ] || { echo "::error::removed postgresql key did not fail ($BAD)"; exit 1; }
           [ "$GOOD_VERSION" = 0.13.4 ] || { echo "::error::chart-version output '$GOOD_VERSION', want 0.13.4"; exit 1; }
           grep -q 'name: test-release-server' "$GOOD_RENDER" || { echo "::error::render holds no immich server"; exit 1; }
-          # Prove the bad case failed for the subchart reason, not a pull error.
-          if helm template t "$CHART_REPO/immich" --version 0.13.4 -f /tmp/bad-values.yaml >/dev/null 2>"$RUNNER_TEMP/bad.err"; then
+          # Prove this helm is patched and the skip is still needed: with
+          # validation on, the good values must meet the $ref refusal.
+          if helm template t "$CHART_REPO/immich" --version 0.13.4 -f /tmp/good-values.yaml >/dev/null 2>"$RUNNER_TEMP/validated.err"; then
+            echo "::error::$(helm version --short) rendered with schema validation on: helm is unpatched, or the chart bundles its schema and skip-schema-validation can go"; exit 1; fi
+          # shellcheck disable=SC2016  # a literal $ref, not an expansion
+          grep -qF 'external schema $ref resolution is not supported' "$RUNNER_TEMP/validated.err" || { cat "$RUNNER_TEMP/validated.err"; exit 1; }
+          # Prove the bad case failed for the subchart reason, not the schema
+          # or a pull error. Same skip flag as the action call above.
+          if helm template t "$CHART_REPO/immich" --version 0.13.4 --skip-schema-validation -f /tmp/bad-values.yaml >/dev/null 2>"$RUNNER_TEMP/bad.err"; then
             echo "::error::bad values rendered"; exit 1; fi
           grep -q 'postgres subchart has been removed' "$RUNNER_TEMP/bad.err" || { cat "$RUNNER_TEMP/bad.err"; exit 1; }
           echo "OCI-COMPLETE"
